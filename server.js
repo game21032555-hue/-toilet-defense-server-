@@ -1,154 +1,99 @@
 const http = require('http');
-const { WebSocketServer } = require('ws');
+const fs = require('fs');
+const path = require('path');
 const crypto = require('crypto');
+const { WebSocketServer } = require('ws');
 
-const PORT = process.env.PORT || 8080;
-const MAX_PLAYERS = 20;
+const PORT = process.env.PORT || 3000;
+const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data', 'users.json');
+const DEV_NAME = 'gameGMTTD';
+const DEV_PASSWORD = process.env.DEVELOPER_PASSWORD || '';
 const rooms = new Map();
 const clients = new Map();
-const trades = new Map();
-let nextServerId = 1001;
-let nextPid = 1;
-
-const server = http.createServer((req, res) => {
-  if (req.url === '/health') {
-    res.writeHead(200, {'content-type':'application/json'});
-    return res.end(JSON.stringify({ok:true, service:'Toilet Defense V26', servers:rooms.size}));
-  }
-  res.writeHead(200, {'content-type':'text/plain; charset=utf-8'});
-  res.end('Toilet Defense V26 online server');
+let nextRoom = 1001, nextPid = 1;
+function loadDb(){ try { const x=JSON.parse(fs.readFileSync(DATA_FILE,'utf8')); return x && x.users ? x : {users:{}}; } catch { return {users:{}}; } }
+let db=loadDb();
+function saveDb(){
+  fs.mkdirSync(path.dirname(DATA_FILE),{recursive:true});
+  const tmp=DATA_FILE+'.tmp'; fs.writeFileSync(tmp,JSON.stringify(db)); fs.renameSync(tmp,DATA_FILE);
+}
+function norm(s){ return String(s||'').trim().toLowerCase(); }
+function hash(p,salt){ return crypto.scryptSync(String(p),salt,64).toString('hex'); }
+function validName(n){ return /^[A-Za-z0-9_]{3,14}$/.test(n); }
+function validPass(p){ return /^\d{9,}$/.test(String(p||'')); }
+function send(ws,o){ if(ws.readyState===1) ws.send(JSON.stringify(o)); }
+function roomList(){ return [...rooms.values()].map(r=>({id:r.id,n:r.players.size,max:20})); }
+function leave(ws){
+ const c=clients.get(ws); if(!c||!c.room)return;
+ const r=rooms.get(c.room); if(r){r.players.delete(c.pid); for(const p of r.players.values())send(p.ws,{t:'pl',pid:c.pid}); if(!r.players.size)rooms.delete(r.id);}
+ c.room=null; c.pid=null;
+}
+function join(ws,msg){
+ const c=clients.get(ws); if(!c||!c.auth){send(ws,{t:'err',m:'กรุณาเข้าสู่ระบบก่อน'});return;}
+ leave(ws);
+ let r=msg.s?rooms.get(Number(msg.s)):null;
+ if(msg.s&&!r){send(ws,{t:'err',m:'ไม่พบหมายเลขเซิร์ฟเวอร์'});return;}
+ if(!r){r=[...rooms.values()].find(x=>x.players.size<20);}
+ if(!r){r={id:nextRoom++,players:new Map(),match:null};rooms.set(r.id,r);}
+ if(r.players.size>=20){send(ws,{t:'err',m:'เซิร์ฟเวอร์เต็ม'});return;}
+ const pid=nextPid++; c.room=r.id;c.pid=pid;c.name=c.name||'ผู้เยี่ยมชม';
+ const others=[...r.players.values()].map(p=>({pid:p.pid,name:p.name,x:0,y:0,z:0,l:'L'}));
+ r.players.set(pid,{ws,pid,name:c.name});
+ send(ws,{t:'joined',s:r.id,pid,players:others});
+ for(const p of r.players.values()) if(p.pid!==pid) send(p.ws,{t:'pj',pid,name:c.name,x:0,y:0,z:0,l:'L'});
+}
+function auth(ws,msg){
+ const c=clients.get(ws);
+ if(msg.action==='guest'){
+   c.auth=true;c.role='guest';c.name='ผู้เยี่ยมชม-'+String(nextPid++);send(ws,{t:'auth_ok',name:c.name,role:'guest'});return;
+ }
+ const name=String(msg.name||'').trim(), password=String(msg.password||''), key=norm(name);
+ if(!validName(name)){send(ws,{t:'auth_error',message:'ชื่อผู้เล่นต้องเป็นภาษาอังกฤษ ตัวเลข หรือ _ ความยาว 3-14 ตัว'});return;}
+ if(!validPass(password)){send(ws,{t:'auth_error',message:'รหัสผ่านต้องเป็นตัวเลขอย่างน้อย 9 หลัก'});return;}
+ if(key===norm(DEV_NAME)){
+   if(!DEV_PASSWORD){send(ws,{t:'auth_error',message:'เซิร์ฟเวอร์ยังไม่ได้ตั้งค่า DEVELOPER_PASSWORD'});return;}
+   const salt=process.env.DEVELOPER_SALT || 'toilet-defense-developer-v1';
+   if(!crypto.timingSafeEqual(Buffer.from(hash(password,salt),'hex'),Buffer.from(hash(DEV_PASSWORD,salt),'hex'))){send(ws,{t:'auth_error',message:'รหัสผ่านผู้พัฒนาไม่ถูกต้อง'});return;}
+   c.auth=true;c.role='developer';c.name=DEV_NAME;send(ws,{t:'auth_ok',name:DEV_NAME,role:'developer'});return;
+ }
+ const existing=db.users[key];
+ if(existing){
+   const a=Buffer.from(hash(password,existing.salt),'hex'), b=Buffer.from(existing.hash,'hex');
+   if(a.length!==b.length||!crypto.timingSafeEqual(a,b)){send(ws,{t:'auth_error',message:'รหัสผ่านไม่ถูกต้อง'});return;}
+ } else {
+   const salt=crypto.randomBytes(16).toString('hex');
+   db.users[key]={name,passwordHint:'numeric-9plus',salt,hash:hash(password,salt),createdAt:Date.now()};
+   try{saveDb();}catch(e){delete db.users[key];send(ws,{t:'auth_error',message:'บันทึกบัญชีไม่ได้ กรุณาลองใหม่'});return;}
+ }
+ c.auth=true;c.role='player';c.name=name;send(ws,{t:'auth_ok',name,role:'player'});
+}
+const server=http.createServer((req,res)=>{
+ if(req.url==='/health'){res.writeHead(200,{'content-type':'application/json'});return res.end(JSON.stringify({ok:true,users:Object.keys(db.users).length,rooms:rooms.size}));}
+ res.writeHead(200,{'content-type':'text/plain; charset=utf-8'});res.end('Toilet Defense Multiplayer Server is running');
 });
-const wss = new WebSocketServer({server});
-
-function send(ws, obj) {
-  if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
-}
-function broadcast(room, obj, except=null) {
-  for (const p of room.players.values()) if (p.ws !== except) send(p.ws, obj);
-}
-function publicServers() {
-  return [...rooms.values()].filter(r=>r.players.size).map(r=>({id:r.id,n:r.players.size,max:MAX_PLAYERS}));
-}
-function sendLists() {
-  const payload={t:'list',servers:publicServers()};
-  for (const ws of clients.keys()) send(ws,payload);
-}
-function roomForJoin(id) {
-  if (id != null) return rooms.get(Number(id));
-  for (const r of rooms.values()) if (r.players.size < MAX_PLAYERS) return r;
-  const r={id:nextServerId++,players:new Map(),nextUid:1,match:null,waiting:null};
-  rooms.set(r.id,r); return r;
-}
-function leave(ws) {
-  const p=clients.get(ws); if (!p) return;
-  const r=p.room;
-  if (r) {
-    r.players.delete(p.pid);
-    broadcast(r,{t:'pl',pid:p.pid});
-    if (r.waiting && r.waiting.members.has(p.pid)) r.waiting.members.delete(p.pid);
-    if (!r.players.size) rooms.delete(r.id);
-  }
-  clients.delete(ws);
-  sendLists();
-}
-function fail(ws,msg){send(ws,{t:'err',m:msg});}
-function join(ws,msg) {
-  const p=clients.get(ws); if(!p)return;
-  if(p.room) leaveRoomOnly(ws,p);
-  const r=roomForJoin(msg.s);
-  if(!r){return fail(ws,'ไม่พบเซิร์ฟเวอร์หมายเลขนี้');}
-  if(r.players.size>=MAX_PLAYERS)return fail(ws,'เซิร์ฟเวอร์เต็มแล้ว (20/20)');
-  p.room=r;p.name=String(msg.name||'Player').slice(0,20);p.pid=nextPid++;
-  r.players.set(p.pid,p);
-  send(ws,{t:'joined',s:r.id,pid:p.pid,players:[...r.players.values()].filter(x=>x!==p).map(x=>({pid:x.pid,name:x.name,x:x.x||0,y:x.y||0,z:x.z||0,l:x.l||'L'}))});
-  broadcast(r,{t:'pj',pid:p.pid,name:p.name,x:0,y:0,z:0,l:'L'},ws);
-  sendLists();
-}
-function leaveRoomOnly(ws,p) {
-  const r=p.room;if(!r)return;
-  r.players.delete(p.pid);broadcast(r,{t:'pl',pid:p.pid});
-  p.room=null;p.pid=null;
-  if(!r.players.size)rooms.delete(r.id);
-}
-function handle(ws,m) {
-  const p=clients.get(ws); if(!p)return;
-  if(m.t==='list'){send(ws,{t:'list',servers:publicServers()});return;}
-  if(m.t==='join'){join(ws,m);return;}
-  if(m.t==='leave'){if(p.room)leaveRoomOnly(ws,p);sendLists();return;}
-  const r=p.room;if(!r){return fail(ws,'กรุณาเข้าร่วมเซิร์ฟเวอร์ก่อน');}
-  if(m.t==='pos'){
-    p.x=Number(m.x)||0;p.y=Number(m.y)||0;p.z=Number(m.z)||0;p.ry=Number(m.ry)||0;p.l=String(m.l||'L').slice(0,8);
-    broadcast(r,{t:'p',pid:p.pid,x:p.x,y:p.y,z:p.z,ry:p.ry,l:p.l},ws);return;
-  }
-  if(m.t==='chat'){
-    const msg=String(m.m||'').trim().slice(0,100);if(msg)broadcast(r,{t:'chat',n:p.name,m:msg},null);return;
-  }
-  if(m.t==='mopen'){
-    if(r.waiting)return fail(ws,'มีห้องรอเล่นอยู่แล้ว');
-    r.waiting={host:p.pid,map:Number(m.map)||0,df:Number(m.df)||0,members:new Map([[p.pid,{pid:p.pid,name:p.name}]])};
-    broadcast(r,{t:'minv',host:p.pid,hn:p.name,map:r.waiting.map,df:r.waiting.df},ws);
-    send(ws,{t:'mroom',host:p.pid,map:r.waiting.map,df:r.waiting.df,members:[...r.waiting.members.values()]});
-    return;
-  }
-  if(m.t==='mjoin'){
-    if(!r.waiting)return fail(ws,'ไม่มีห้องรอเล่น');
-    r.waiting.members.set(p.pid,{pid:p.pid,name:p.name});
-    const roomMsg={t:'mroom',host:r.waiting.host,map:r.waiting.map,df:r.waiting.df,members:[...r.waiting.members.values()]};
-    broadcast(r,roomMsg);return;
-  }
-  if(m.t==='mleave'||m.t==='mcancel'){
-    if(!r.waiting)return;
-    if(m.t==='mcancel'&&r.waiting.host!==p.pid)return fail(ws,'เฉพาะเจ้าห้องเท่านั้น');
-    r.waiting.members.delete(p.pid);
-    if(m.t==='mcancel'||r.waiting.members.size===0){r.waiting=null;broadcast(r,{t:'mclose'});}
-    else {if(r.waiting.host===p.pid)r.waiting.host=r.waiting.members.keys().next().value;broadcast(r,{t:'mroom',host:r.waiting.host,map:r.waiting.map,df:r.waiting.df,members:[...r.waiting.members.values()]});}
-    return;
-  }
-  if(m.t==='mgo'){
-    if(!r.waiting||r.waiting.host!==p.pid)return fail(ws,'เฉพาะเจ้าห้องเริ่มเกมได้');
-    const q=r.waiting;r.waiting=null;
-    const match={rid:crypto.randomUUID(),seed:crypto.randomInt(1,2147483647),map:q.map,df:q.df,host:q.host,members:[...q.members.values()]};
-    r.match=match;
-    broadcast(r,{t:'mgo',rid:match.rid,seed:match.seed,map:match.map,df:match.df,host:match.host,members:match.members});
-    return;
-  }
-  if(m.t==='mm'){
-    if(!r.match)return;
-    const payload={t:'mm',...m};
-    broadcast(r,payload,ws);return;
-  }
-  // Server-side unit trade handshake. The client UI can call these messages:
-  // trade_offer {to,unit}, trade_accept {id}, trade_cancel {id}.
-  if(m.t==='trade_offer'){
-    const to=r.players.get(Number(m.to));
-    if(!to||to===p)return fail(ws,'ไม่พบผู้เล่นที่ต้องการเทรด');
-    const id=crypto.randomUUID();
-    const offer={id,from:p.pid,to:to.pid,unit:m.unit,created:Date.now(),state:'pending'};
-    trades.set(id,offer);
-    send(to.ws,{t:'trade_offer',id,from:p.pid,name:p.name,unit:m.unit});
-    send(ws,{t:'trade_pending',id,to:to.pid});return;
-  }
-  if(m.t==='trade_accept'||m.t==='trade_cancel'){
-    const offer=trades.get(String(m.id));if(!offer)return fail(ws,'คำขอเทรดหมดอายุหรือไม่มีอยู่');
-    if(m.t==='trade_cancel'){
-      if(p.pid!==offer.from&&p.pid!==offer.to)return;
-      trades.delete(offer.id);
-      const other=r.players.get(p.pid===offer.from?offer.to:offer.from);
-      if(other)send(other.ws,{t:'trade_cancelled',id:offer.id});
-      return;
-    }
-    if(p.pid!==offer.to)return fail(ws,'เฉพาะผู้รับคำขอเท่านั้นที่ยืนยันได้');
-    // This server intentionally does not mutate inventories: the game must validate
-    // ownership and atomically exchange unit IDs against authenticated player saves.
-    // Do not trust a client-supplied unit object as proof of ownership.
-    return fail(ws,'ระบบแลกยูนิตต้องเชื่อมกับฐานข้อมูลบัญชีและคลังยูนิตก่อนเปิดใช้งาน');
-  }
-}
+const wss=new WebSocketServer({server});
 wss.on('connection',ws=>{
-  clients.set(ws,{ws,pid:null,name:'Player',room:null});
-  send(ws,{t:'hello',max:MAX_PLAYERS});
-  ws.on('message',buf=>{try{const m=JSON.parse(buf.toString());if(m&&typeof m.t==='string')handle(ws,m);}catch{}});
-  ws.on('close',()=>leave(ws));
-  ws.on('error',()=>leave(ws));
+ clients.set(ws,{auth:false,role:null,name:null,room:null,pid:null});
+ ws.on('message',raw=>{
+  let m;try{m=JSON.parse(raw.toString())}catch{return;}
+  const c=clients.get(ws); if(!c)return;
+  if(m.t==='auth'){auth(ws,m);return;}
+  if(m.t==='list'){send(ws,{t:'list',servers:roomList()});return;}
+  if(m.t==='join'){join(ws,m);return;}
+  if(m.t==='leave'){leave(ws);send(ws,{t:'list',servers:roomList()});return;}
+  if(!c.auth){send(ws,{t:'err',m:'กรุณาเข้าสู่ระบบก่อน'});return;}
+  const r=c.room&&rooms.get(c.room); if(!r)return;
+  if(m.t==='pos'){const p=r.players.get(c.pid);if(!p)return;for(const q of r.players.values())if(q.pid!==c.pid)send(q.ws,{t:'p',pid:c.pid,x:m.x,y:m.y,z:m.z,ry:m.ry,l:m.l});}
+  else if(m.t==='chat'){for(const p of r.players.values())send(p.ws,{t:'chat',n:c.name,m:String(m.m||'').slice(0,100)});}
+  else if(m.t==='admin_event'){
+    if(c.role!=='developer'){send(ws,{t:'err',m:'ไม่มีสิทธิ์ผู้พัฒนา'});return;}
+    const event={title:String(m.title||'').slice(0,50),description:String(m.description||'').slice(0,240),createdAt:Date.now()};
+    if(!event.title){send(ws,{t:'err',m:'กรอกชื่ออีเวนต์'});return;}
+    for(const q of wss.clients)send(q,{t:'event',...event});
+    send(ws,{t:'admin_ok',action:'event'});
+  }
+  else if(m.t==='mopen'){if(c.role!=='developer'&&m.admin){send(ws,{t:'err',m:'ไม่มีสิทธิ์'});return;} }
+ });
+ ws.on('close',()=>{leave(ws);clients.delete(ws);});
 });
-server.listen(PORT,'0.0.0.0',()=>console.log(`Toilet Defense V26 listening on ${PORT}`));
+server.listen(PORT,()=>console.log('Toilet Defense auth server listening on '+PORT));

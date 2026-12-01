@@ -1,22 +1,22 @@
-# Toilet Defense V26 — Server
+# Toilet Defense V26 Auth Server
 
-## Deploy on Railway (new service; not the old Render service)
-1. Create a GitHub account and a new **private** repository named `toilet-defense-v26-server`.
-2. Upload `server.js`, `package.json`, and this README to the repository root.
-3. Open https://railway.app/ and sign in with GitHub.
-4. Choose **New Project → Deploy from GitHub repo**, then select `toilet-defense-v26-server`.
-5. Railway installs dependencies from `package.json` and runs `npm start`.
-6. In the service settings, add a public domain (Networking → Generate Domain).
-7. Copy the generated domain. The game needs a secure WebSocket address: change `https://` to `wss://`.
-   Example: `https://your-app.up.railway.app` becomes `wss://your-app.up.railway.app`.
-8. In Toilet Defense V26, open Online, paste the `wss://` address, connect, then choose a server or enter your friend's server number.
+## Deploy on Railway
+1. Push `server.js`, `package.json`, and this README to the GitHub repository.
+2. In Railway, set **Start Command** to `npm start` if it is not detected automatically.
+3. Add a Railway Volume mounted at `/data` so accounts persist across redeploys.
+4. Add Variables:
+   - `DATA_FILE=/data/users.json`
+   - `DEVELOPER_PASSWORD` = a private numeric password with at least 9 digits (do not put it in GitHub or APK)
+   - `DEVELOPER_SALT` = a long random private value
+5. Redeploy and check `/health`.
 
-## Health check
-Open `https://YOUR-DOMAIN/health`. It should return JSON with `ok:true`.
+## Account behavior
+- First login with a new username registers it.
+- Later logins verify the password.
+- Usernames are globally unique, case-insensitive, 3–14 characters, letters/numbers/underscore.
+- Passwords are numeric and at least 9 digits.
+- `gameGMTTD` is reserved for the single developer account and authenticated against Railway environment variables.
+- Guest sessions are temporary and get unique guest display names.
 
-## Current scope and important limitations
-- Rooms are created automatically and capped at 20 connected players.
-- Server list, join-by-number, movement sync, chat, and the existing lobby room/match relay are supported.
-- The server process is in-memory: a redeploy/restart clears rooms and disconnects players.
-- Account authentication, persistent cloud saves, secure inventory ownership, fully atomic unit trading, and cross-server friend invites are not implemented yet. The V26 APK currently disables the old offline code-trading method rather than pretending it is a secure online trade.
-- Do not publish admin credentials or private account data in this repository.
+## Important
+The JSON database is stored at `DATA_FILE`. Without a persistent Railway Volume, accounts may be lost when the service is recreated. Keep `DEVELOPER_PASSWORD` private. The current developer panel supports server-broadcast event announcements and validates model JSON input; a full visual model editor and permanent model catalog are not included yet.
